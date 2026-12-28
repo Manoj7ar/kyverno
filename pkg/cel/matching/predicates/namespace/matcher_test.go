@@ -291,3 +291,139 @@ func TestGetNamespaceDifferentNames(t *testing.T) {
 		}
 	}
 }
+
+func podAttr(namespace string) admission.Attributes {
+	return admission.NewAttributesRecord(
+		nil,
+		nil,
+		schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
+		namespace,
+		"web",
+		schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"},
+		"",
+		admission.Create,
+		&metav1.CreateOptions{},
+		false,
+		nil,
+	)
+}
+
+func TestMatchNamespaceSelectorMissingNamespace(t *testing.T) {
+	matcher := namespace.Matcher{Namespace: nil}
+
+	t.Run("label selector errors instead of skipping", func(t *testing.T) {
+		hook := &registrationv1.ValidatingWebhook{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"env": "prod"},
+			},
+		}
+		matches, err := matcher.MatchNamespaceSelector(
+			webhook.NewValidatingWebhookAccessor("hook", "cfg", hook),
+			podAttr("prod"),
+		)
+		if err == nil {
+			t.Fatalf("expected an error when the namespace cannot be loaded, matches=%v", matches)
+		}
+		if matches {
+			t.Fatal("a missing namespace must not be reported as a match")
+		}
+	})
+
+	t.Run("negative label selector errors instead of matching the stand-in", func(t *testing.T) {
+		hook := &registrationv1.ValidatingWebhook{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key:      "env",
+					Operator: metav1.LabelSelectorOpDoesNotExist,
+				}},
+			},
+		}
+		matches, err := matcher.MatchNamespaceSelector(
+			webhook.NewValidatingWebhookAccessor("hook", "cfg", hook),
+			podAttr("prod"),
+		)
+		if err == nil {
+			t.Fatalf("expected an error when the namespace cannot be loaded, matches=%v", matches)
+		}
+	})
+
+	t.Run("name selector still matches from the request namespace", func(t *testing.T) {
+		hook := &registrationv1.ValidatingWebhook{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"kubernetes.io/metadata.name": "prod"},
+			},
+		}
+		matches, err := matcher.MatchNamespaceSelector(
+			webhook.NewValidatingWebhookAccessor("hook", "cfg", hook),
+			podAttr("prod"),
+		)
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if !matches {
+			t.Fatal("expected the name selector to match")
+		}
+	})
+
+	t.Run("loaded namespace still evaluates label selectors", func(t *testing.T) {
+		loaded := namespace.Matcher{Namespace: &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "prod",
+				Labels: map[string]string{"env": "prod"},
+			},
+		}}
+		hook := &registrationv1.ValidatingWebhook{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"env": "prod"},
+			},
+		}
+		matches, err := loaded.MatchNamespaceSelector(
+			webhook.NewValidatingWebhookAccessor("hook", "cfg", hook),
+			podAttr("prod"),
+		)
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if !matches {
+			t.Fatal("expected the loaded namespace to match")
+		}
+	})
+}
+
+func TestMatchNamespaceSelectorUsesLabelsFromNamespaceRequest(t *testing.T) {
+	matcher := namespace.Matcher{Namespace: nil}
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "prod",
+			Labels: map[string]string{"env": "prod"},
+		},
+	}
+	attr := admission.NewAttributesRecord(
+		ns,
+		nil,
+		schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Namespace"},
+		"",
+		"prod",
+		schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"},
+		"",
+		admission.Create,
+		&metav1.CreateOptions{},
+		false,
+		nil,
+	)
+	hook := &registrationv1.ValidatingWebhook{
+		NamespaceSelector: &metav1.LabelSelector{
+			MatchLabels: map[string]string{"env": "prod"},
+		},
+	}
+	matches, err := matcher.MatchNamespaceSelector(
+		webhook.NewValidatingWebhookAccessor("hook", "cfg", hook),
+		attr,
+	)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if !matches {
+		t.Fatal("expected the namespace create request to match its own labels")
+	}
+}

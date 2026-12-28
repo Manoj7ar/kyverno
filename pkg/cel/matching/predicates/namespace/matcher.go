@@ -48,7 +48,7 @@ func (m *Matcher) GetNamespace(name string) (metav1.Object, error) {
 		return &minimalNamespace{
 			name: name,
 			labels: map[string]string{
-				"kubernetes.io/metadata.name": name,
+				namespaceNameLabel: name,
 			},
 		}, nil
 	}
@@ -119,6 +119,16 @@ func (m *Matcher) MatchNamespaceSelector(p NamespaceSelectorProvider, attr admis
 		return true, nil
 	}
 
+	// A missing namespace object is normal for the CLI, which may only know the
+	// namespace name. The stand-in built by GetNamespace carries
+	// kubernetes.io/metadata.name and nothing else. Evaluating any other label
+	// against that stand-in treats a failed lookup as "the selector does not
+	// match", which skips the policy. A selector that needs a real namespace
+	// label must fail instead, so failurePolicy can deny the request.
+	if m.namespaceObjectMissing() && !namespaceLabelsFromRequest(attr) && selectorNeedsNamespaceLabels(selector) {
+		return false, apierrors.NewInternalError(fmt.Errorf("namespace %q could not be loaded", namespaceName))
+	}
+
 	namespaceLabels, err := m.GetNamespaceLabels(attr)
 	// this means the namespace is not found, for backwards compatibility,
 	// return a 404
@@ -133,6 +143,41 @@ func (m *Matcher) MatchNamespaceSelector(p NamespaceSelectorProvider, attr admis
 		return false, apierrors.NewInternalError(err)
 	}
 	return selector.Matches(labels.Set(namespaceLabels)), nil
+}
+
+const namespaceNameLabel = "kubernetes.io/metadata.name"
+
+func (m *Matcher) namespaceObjectMissing() bool {
+	if m.Namespace == nil {
+		return true
+	}
+	value := reflect.ValueOf(m.Namespace)
+	return value.Kind() == reflect.Pointer && value.IsNil()
+}
+
+// namespaceLabelsFromRequest reports whether GetNamespaceLabels reads labels
+// from the request object rather than from the namespace matcher. That is the
+// case when the request itself creates or updates a Namespace.
+func namespaceLabelsFromRequest(attr admission.Attributes) bool {
+	return attr.GetResource().Resource == "namespaces" &&
+		len(attr.GetSubresource()) == 0 &&
+		(attr.GetOperation() == admission.Create || attr.GetOperation() == admission.Update)
+}
+
+// selectorNeedsNamespaceLabels reports whether selector depends on any label
+// other than kubernetes.io/metadata.name. The namespace name is known from the
+// request even when the Namespace object was not loaded.
+func selectorNeedsNamespaceLabels(selector labels.Selector) bool {
+	requirements, selectable := selector.Requirements()
+	if !selectable {
+		return true
+	}
+	for _, requirement := range requirements {
+		if requirement.Key() != namespaceNameLabel {
+			return true
+		}
+	}
+	return false
 }
 
 // minimalNamespace implements metav1.Object for CLI mode
